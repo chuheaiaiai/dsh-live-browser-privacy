@@ -205,6 +205,38 @@
   class PageAdmissionError extends ClientGuardError {}
   class ObservationDeadlineError extends ClientGuardError {}
 
+  // Only the direct native loadURL rejection may contribute a fixed negative
+  // diagnostic. Never classify text that can contain a URL, page data or secrets.
+  const navigationFailureCodes = new Map([
+    ['ERR_ABORTED', 'NAVIGATION_INTERRUPTED'],
+    ['ERR_NAME_NOT_RESOLVED', 'NAVIGATION_DNS_FAILED'],
+    ['ERR_CONNECTION_RESET', 'NAVIGATION_CONNECTION_FAILED'],
+    ['ERR_CONNECTION_REFUSED', 'NAVIGATION_CONNECTION_FAILED'],
+    ['ERR_CONNECTION_TIMED_OUT', 'NAVIGATION_NETWORK_TIMEOUT'],
+    ['ERR_TIMED_OUT', 'NAVIGATION_NETWORK_TIMEOUT'],
+    ['ERR_PROXY_CONNECTION_FAILED', 'NAVIGATION_PROXY_FAILED'],
+    ['ERR_TUNNEL_CONNECTION_FAILED', 'NAVIGATION_PROXY_FAILED'],
+    ['ERR_SSL_PROTOCOL_ERROR', 'NAVIGATION_TLS_FAILED'],
+    ['ERR_CERT_AUTHORITY_INVALID', 'NAVIGATION_TLS_FAILED'],
+    ['ERR_CERT_COMMON_NAME_INVALID', 'NAVIGATION_TLS_FAILED'],
+    ['ERR_CERT_DATE_INVALID', 'NAVIGATION_TLS_FAILED'],
+  ]);
+  const nativeNavigationFailures = new WeakMap();
+  function nativeNavigationFailure(error) {
+    let code;
+    try {
+      if (typeof error === 'object' && error !== null) {
+        const descriptor = Object.getOwnPropertyDescriptor(error, 'code');
+        if (descriptor && Object.hasOwn(descriptor, 'value')) code = navigationFailureCodes.get(descriptor.value);
+      }
+    } catch {
+      // An unexpected error shape grants no diagnostic classification.
+    }
+    const guarded = new ClientGuardError('Native browser navigation rejected; raw detail redacted');
+    nativeNavigationFailures.set(guarded, code ?? 'NAVIGATION_NATIVE_REJECTED');
+    return guarded;
+  }
+
   function serializePageParams(method, raw) {
     const params = Object.create(null);
     if (raw !== undefined && raw !== null) {
@@ -1721,14 +1753,19 @@
       if (unavailable) throw new PageAdmissionError('Current browser URL is unavailable');
       return admittedPageURL(value);
     };
+    const readinessDeadline = (receipt) => Math.min(Date.now() + waitLimitMs, receipt.deadlineAt);
+    // Once a navigation has been issued, observe that attempt within the
+    // original Host deadline, not a second, shorter mount/readiness limit.
+    const navigationDeadline = (receipt) =>
+      (receipt.originalDeadlineAt === undefined ? readinessDeadline(receipt) : receipt.deadlineAt);
     const waitForNavigationPage = async (
       item,
       element,
       receipt,
       allowInitialBlank = false,
       onReady,
+      deadline = readinessDeadline(receipt),
     ) => {
-      const deadline = Math.min(Date.now() + waitLimitMs, receipt.deadlineAt);
       do {
         checkReceipt(receipt);
         const url = bootstrapPageURL(item, element, receipt);
@@ -1743,8 +1780,13 @@
         'Owned native browser did not become ready with an admitted HTTP(S) page',
       );
     };
-    const waitFor = async (sessionId, check, message, receipt) => {
-      const deadline = Math.min(Date.now() + waitLimitMs, receipt.deadlineAt);
+    const waitFor = async (
+      sessionId,
+      check,
+      message,
+      receipt,
+      deadline = readinessDeadline(receipt),
+    ) => {
       do {
         checkReceipt(receipt);
         sessionGuard(sessionId);
@@ -2125,9 +2167,12 @@
           () => viewFor(item),
           'Native sidebar did not create its owned webview',
           receipt,
+          navigationDeadline(receipt),
         );
         checkReceipt(receipt);
-        await waitForNavigationPage(item, element, receipt);
+        await waitForNavigationPage(
+          item, element, receipt, false, undefined, navigationDeadline(receipt),
+        );
         checkReceipt(receipt);
         guardView(item, element, undefined, receipt);
       } else {
@@ -2176,17 +2221,19 @@
                 },
                 (error) => {
                   settled();
-                  throw error;
+                  throw nativeNavigationFailure(error);
                 },
               );
             } catch (error) {
               settled();
-              throw error;
+              throw nativeNavigationFailure(error);
             }
           });
         });
         checkReceipt(receipt);
-        await waitForNavigationPage(item, element, receipt);
+        await waitForNavigationPage(
+          item, element, receipt, false, undefined, navigationDeadline(receipt),
+        );
         checkReceipt(receipt);
         guardView(item, element, undefined, receipt);
       }
@@ -2194,10 +2241,11 @@
         item.sessionId,
         () => {
           guardView(item, element, undefined, receipt);
-          return !readNative(receipt, element, 'isLoading');
+          return readNative(receipt, element, 'isLoading') === false;
         },
         'Owned browser page did not finish navigation',
         receipt,
+        navigationDeadline(receipt),
       );
       checkReceipt(receipt);
       guardView(item, element, undefined, receipt);
@@ -3454,12 +3502,18 @@
           checkResultReceipt(receipt, value);
         } catch (error) {
           if (receipt) receipt.outcomeUnknown = true;
+          const navigationFailure =
+            command.method === 'navigate' && receipt && currentReceipt(receipt) &&
+            !worker.quarantined && !receipt.nativePending && Date.now() < receipt.deadlineAt
+              ? nativeNavigationFailures.get(error)
+              : undefined;
           outcome = {
             ok: false,
             error:
               error instanceof ClientGuardError
                 ? error.message
                 : 'Native browser command failed; details redacted',
+            ...(navigationFailure ? { navigationFailure } : {}),
           };
         }
         if (stopped || lifetime.signal.aborted) return;
