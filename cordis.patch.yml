@@ -1,0 +1,7 @@
+# Existing DSH sidebar only; no app archive changes or additional windows.
+- insert:
+    - id: dsh-live-browser-privacy
+      name: dsh-live-browser-privacy
+      config:
+        confirmSensitive: true
+        imageDir: ''

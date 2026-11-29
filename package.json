@@ -1,0 +1,72 @@
+{
+  "name": "dsh-live-browser-privacy",
+  "version": "0.3.0-privacy.2",
+  "private": true,
+  "description": "Unofficial privacy-focused fork of the DSH native-sidebar browser plugin. No arbitrary page scripts, local-file upload, or download listings.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["dsh-plugin", "deepseek-harness", "browser", "privacy"],
+  "upstream": {
+    "repository": "https://github.com/c347087870/dsh-live-browser",
+    "commit": "1189a4f54c8c3f49c9f1a2474166544e6e82e66a",
+    "author": "c347087870"
+  },
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "client.js",
+    "cordis.patch.yml",
+    "lib",
+    "LICENSE",
+    "LICENSES",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md",
+    "README.en.md",
+    "PRIVACY.md"
+  ],
+  "engines": {
+    "node": ">=22.19",
+    "dsh": ">=0.2.1-rc.3 <0.3.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/schemastery": "^3.18.1",
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.3 <0.3.0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.2.1-rc.3 <0.3.0",
+    "@deepseek-ai/dsh-client-ui-sidebar-right": ">=0.2.1-rc.3 <0.3.0",
+    "@deepseek-ai/dsh-cordis-client-runner": ">=0.2.1-rc.3 <0.3.0",
+    "@deepseek-ai/dsh-cordis-host-runner": ">=0.2.1-rc.3 <0.3.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true },
+    "@deepseek-ai/dsh-tools": { "optional": true },
+    "@deepseek-ai/dsh-host-webserver": { "optional": true },
+    "@deepseek-ai/dsh-client-ui-sidebar-right": { "optional": true },
+    "@deepseek-ai/dsh-cordis-client-runner": { "optional": true },
+    "@deepseek-ai/dsh-cordis-host-runner": { "optional": true }
+  },
+  "devDependencies": {
+    "eslint": "9.39.4",
+    "eslint-config-ali": "16.6.0",
+    "prettier": "3.6.2"
+  },
+  "dsh": {
+    "plugin": true,
+    "kind": "server",
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-sidebar-right", "@deepseek-ai/dsh-cordis-client-runner"]
+    }
+  },
+  "scripts": {
+    "lint": "eslint --report-unused-disable-directives-severity error client.js lib test scripts eslint.config.mjs",
+    "test": "node --test --experimental-test-isolation=none test/*.mjs",
+    "verify:package": "node scripts/verify-package.mjs"
+  }
+}
