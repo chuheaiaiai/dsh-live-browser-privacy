@@ -1,6 +1,13 @@
 # DSH 侧栏浏览器 · 隐私候选版
 
-## 最新已验证版：`0.3.0-privacy.3.rc5fix.3`
+## 最新已验证版：`0.3.0-privacy.3.rc5fix.4`
+
+- [下载安装包](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/28eb056202c356ee663aadac0a839eef1adb4c95/dsh-live-browser-privacy-0.3.0-privacy.3.rc5fix.4.tgz) · [SHA-256](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/28eb056202c356ee663aadac0a839eef1adb4c95/SHA256SUMS.txt)。
+- 安装：下载 `.tgz`，在 Windows DSH Desktop → 插件 → 添加插件中使用其本机绝对路径。不要与社区原版同时启用。
+- 已在 DSH Desktop `0.2.2-rc.5` 实测：普通慢导航超时后，只复查一次原自有标签即可在页面就绪时继续新操作；旧结果仍未知，不刷新或重放。敏感操作及截图的确认仍保留。
+- 下方保留旧版资料；默认分支其余旧文件、安装包分支和历史标签不替换。
+
+## 上一版：`0.3.0-privacy.3.rc5fix.3`
 
 - [下载安装包](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/0c547d8da337db8e660ac794c395f4683e6ef92a/dsh-live-browser-privacy-0.3.0-privacy.3.rc5fix.3.tgz) · [SHA-256](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/0c547d8da337db8e660ac794c395f4683e6ef92a/SHA256SUMS.txt)。
 - 安装：在 GitHub 下载 `.tgz`，打开 DSH Desktop → 插件 → 添加插件，选择安装包的本机绝对路径。不要与社区原版同时启用。
