@@ -1,5 +1,13 @@
 # DSH 侧栏浏览器 · 隐私候选版
 
+## 最新已验证版：`0.3.0-privacy.3.rc5fix.3`
+
+- [下载安装包](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/0c547d8da337db8e660ac794c395f4683e6ef92a/dsh-live-browser-privacy-0.3.0-privacy.3.rc5fix.3.tgz) · [SHA-256](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/0c547d8da337db8e660ac794c395f4683e6ef92a/SHA256SUMS.txt)。
+- 安装：在 GitHub 下载 `.tgz`，打开 DSH Desktop → 插件 → 添加插件，选择安装包的本机绝对路径。不要与社区原版同时启用。
+- 已在 Windows DSH Desktop `0.2.2-rc.5` 检验慢首航和切换对话后的原标签读写。旧实例标签不迁移；截图仍需目标可见并逐次确认。
+- 下方保留原版本资料；本仓默认分支的旧源文件和历史标签未作为新版替换。
+
+
 [English](README.en.md) · [数据与权限说明](PRIVACY.md) · [来源与许可](THIRD_PARTY_NOTICES.md)
 
 `dsh-live-browser-privacy@0.3.0-privacy.2` 是社区 `dsh-live-browser` 的**非官方派生版**，使用 DSH 现有的 Electron 侧栏。操作只绑定发起会话、本插件实例创建的标签；不启动其他浏览器，也不修改 DSH 主程序。
