@@ -5,21 +5,19 @@
 - [下载安装包](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/28eb056202c356ee663aadac0a839eef1adb4c95/dsh-live-browser-privacy-0.3.0-privacy.3.rc5fix.4.tgz) · [SHA-256](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/28eb056202c356ee663aadac0a839eef1adb4c95/SHA256SUMS.txt)。
 - 安装：下载 `.tgz`，在 Windows DSH Desktop → 插件 → 添加插件中使用其本机绝对路径。不要与社区原版同时启用。
 - 已在 DSH Desktop `0.2.2-rc.5` 实测：普通慢导航超时后，只复查一次原自有标签即可在页面就绪时继续新操作；旧结果仍未知，不刷新或重放。敏感操作及截图的确认仍保留。
-- 下方保留旧版资料；默认分支其余旧文件、安装包分支和历史标签不替换。
-
-## 上一版：`0.3.0-privacy.3.rc5fix.3`
-
-- [下载安装包](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/0c547d8da337db8e660ac794c395f4683e6ef92a/dsh-live-browser-privacy-0.3.0-privacy.3.rc5fix.3.tgz) · [SHA-256](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/0c547d8da337db8e660ac794c395f4683e6ef92a/SHA256SUMS.txt)。
-- 安装：在 GitHub 下载 `.tgz`，打开 DSH Desktop → 插件 → 添加插件，选择安装包的本机绝对路径。不要与社区原版同时启用。
-- 已在 Windows DSH Desktop `0.2.2-rc.5` 检验慢首航和切换对话后的原标签读写。旧实例标签不迁移；截图仍需目标可见并逐次确认。
-- 下方保留原版本资料；本仓默认分支的旧源文件和历史标签未作为新版替换。
-
+- 本仓 `main` 已包含本版源码；旧版本、标签和安装包归档继续保留。
 
 [English](README.en.md) · [数据与权限说明](PRIVACY.md) · [来源与许可](THIRD_PARTY_NOTICES.md)
 
-`dsh-live-browser-privacy@0.3.0-privacy.2` 是社区 `dsh-live-browser` 的**非官方派生版**，使用 DSH 现有的 Electron 侧栏。操作只绑定发起会话、本插件实例创建的标签；不启动其他浏览器，也不修改 DSH 主程序。
+`dsh-live-browser-privacy@0.3.0-privacy.3.rc5fix.4` 是社区 `dsh-live-browser` 的**非官方派生版**，使用 DSH 现有的 Electron 侧栏。操作只绑定发起会话、本插件实例创建的标签；不启动其他浏览器，也不修改 DSH 主程序。
+
+**切换对话后**，原对话的任务可以继续操作 DSH 保留的同一个已初始化自有标签，不会切回或展开界面。新版不在健康检查时主动中断尚未返回的轮询，也不把会话选中状态当成已经显示。首次初始化仍需原对话在前台；若原生视图已被替换，不接管新视图。新对话不能控制旧标签，截图仍需要目标标签可见并逐次确认。
 
 本候选修正首次连接时多个客户端的应答竞态：未持有目标会话归属的客户端不再抢先结案。若时限内没有可确认的客户端，连接仍失败；不会因超时自动切换界面、接管标签或重放操作。
+
+冷首航只提交一次原生地址表单。`navigation_submitted` 表示提交本身已正常应答，不表示网页已加载；它不等待远端网页占满整条命令的截止时间。随后用 `browser_status` 对原自有标签另作只读检查，核对同一个标签与原生视图、同源 HTTP(S) 地址和原生空闲状态。在观测通过前，同会话的新网页动作不执行；跨源、视图替换或无页面时也不会自动放行或重试。这个检查只判断当前页面，不追认旧导航成功。
+
+命令超时后，用一次 `browser_status` 查看原自有标签的当前状态；`observedPage` 与 `priorOutcome` 分开，只返回站点来源和固定状态，不读页面内容。只有新版普通 `browser_navigate` 原生调用已正常结束，且原标签、原生 guest 和目标来源仍一致并已就绪时，这次复查才放行**后续**操作。敏感写、缺证和旧版回执不放行；不补认、取消或重放旧操作。截图确认仍按次。
 
 ## 与原版的区别
 
@@ -34,14 +32,6 @@
 
 本候选保留 `private: true`，不准备直接执行 `npm publish`。实际发布前，发布方须核实本地修改的再分发授权，填入自己的维护者和仓库资料，核对目标市场规则，并在独立测试环境验证原生侧栏及截图。完整 MIT 声明随包分发。
 
-## 从干净源码验证
+## 验证范围
 
-```sh
-npm ci --ignore-scripts --no-audit --no-fund
-npm run lint
-npm test
-npm pack --ignore-scripts --json --pack-destination . > pack-manifest.json
-npm run verify:package -- pack-manifest.json
-```
-
-Lint 使用锁定的阿里巴巴前端 JavaScript 配套规则，覆盖宿主、客户端、注入网页的函数和测试。回归使用合成页面、VM 或回环测试夹具，不打开已登录网页。另有可选的纯 Node 宿主兼容检查：由调用者显式在可信的 DSH Electron Node 模式下设置 `ELECTRON_RUN_AS_NODE=1`、`DSH_COMPAT_HOST_ROOT`，并运行 `scripts/security-host-compat.mjs`。该检查只验证宿主模块契约，不代替原生 GUI/像素验收。
+审阅源码的 1001 项回归通过，并在 Windows DSH Desktop `0.2.2-rc.5` 验证同一标签慢导航超时后的续接。`main` 只包含发包文件，不含开发用测试夹具或锁文件；请用上方 SHA-256 核对下载的正式安装包。

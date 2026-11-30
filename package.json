@@ -1,6 +1,6 @@
 {
   "name": "dsh-live-browser-privacy",
-  "version": "0.3.0-privacy.2",
+  "version": "0.3.0-privacy.3.rc5fix.4",
   "private": true,
   "description": "Unofficial privacy-focused fork of the DSH native-sidebar browser plugin. No arbitrary page scripts, local-file upload, or download listings.",
   "type": "module",

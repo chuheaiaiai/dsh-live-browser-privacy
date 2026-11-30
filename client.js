@@ -4,6 +4,7 @@
   const GUEST_SELECTOR = 'webview[data-sidebar-browser-frame="webview"]';
   const POLL_WAIT_MS = 25000;
   const POLL_RETRY_MS = 250;
+  const NAVIGATION_WAKE_EVENTS = ['dom-ready', 'did-navigate', 'did-navigate-in-page', 'did-finish-load', 'did-stop-loading', 'did-fail-load'];
   const CHANNEL = '/dsh-live-browser-privacy';
   const GUEST_METHODS = Object.freeze({ back: 'goBack', forward: 'goForward', reload: 'reload' });
 
@@ -44,7 +45,26 @@
     'phase',
   ];
   const READONLY_PHASES = ['prepare', 'commit', 'release'];
+  const STATUS_INPUT_KEYS = ['sessionId', 'panelId', 'generationId', 'commandId', 'continuationEpoch', 'requestId', 'tabId'];
+  const STATUS_PHASES = ['loading', 'ready', 'blank', 'failed', 'unavailable'];
+  const statusTab = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,200}$/u.test(value);
+  const statusId = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/u.test(value);
+  function statusInput(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Reflect.ownKeys(raw).length !== STATUS_INPUT_KEYS.length) return;
+    const copy = {};
+    for (const key of STATUS_INPUT_KEYS) {
+      const field = Object.getOwnPropertyDescriptor(raw, key);
+      if (field?.enumerable !== true || !Object.hasOwn(field, 'value')) return;
+      copy[key] = field.value;
+    }
+    if (!validSession(copy.sessionId) || !['panelId', 'generationId', 'requestId'].every((key) => statusId(copy[key])) ||
+        !statusId(copy.commandId) || !Number.isSafeInteger(copy.continuationEpoch) || copy.continuationEpoch < 0 ||
+        (copy.tabId !== null && !statusTab(copy.tabId))) return;
+    return Object.freeze(copy);
+  }
   const NAVIGATION_POLICY = 'native-navigation-origin-v1';
+  const STATUS_CONTINUATION_POLICY = 'exact-status-v1';
+  const COLD_NAVIGATION_PENDING = 'NAVIGATION_PENDING';
   const CAPTURE_POLICY = 'native-capture-lane-v1';
   const CAPTURE_VISIBILITY_PREFIX = 'CAPTURE_NOT_VISIBLE_V18_';
   const CAPTURE_VISIBILITY_GATES = Object.freeze([
@@ -204,6 +224,38 @@
   class ClientGuardError extends Error {}
   class PageAdmissionError extends ClientGuardError {}
   class ObservationDeadlineError extends ClientGuardError {}
+
+  // Only the direct native loadURL rejection may contribute a fixed negative
+  // diagnostic. Never classify text that can contain a URL, page data or secrets.
+  const navigationFailureCodes = new Map([
+    ['ERR_ABORTED', 'NAVIGATION_INTERRUPTED'],
+    ['ERR_NAME_NOT_RESOLVED', 'NAVIGATION_DNS_FAILED'],
+    ['ERR_CONNECTION_RESET', 'NAVIGATION_CONNECTION_FAILED'],
+    ['ERR_CONNECTION_REFUSED', 'NAVIGATION_CONNECTION_FAILED'],
+    ['ERR_CONNECTION_TIMED_OUT', 'NAVIGATION_NETWORK_TIMEOUT'],
+    ['ERR_TIMED_OUT', 'NAVIGATION_NETWORK_TIMEOUT'],
+    ['ERR_PROXY_CONNECTION_FAILED', 'NAVIGATION_PROXY_FAILED'],
+    ['ERR_TUNNEL_CONNECTION_FAILED', 'NAVIGATION_PROXY_FAILED'],
+    ['ERR_SSL_PROTOCOL_ERROR', 'NAVIGATION_TLS_FAILED'],
+    ['ERR_CERT_AUTHORITY_INVALID', 'NAVIGATION_TLS_FAILED'],
+    ['ERR_CERT_COMMON_NAME_INVALID', 'NAVIGATION_TLS_FAILED'],
+    ['ERR_CERT_DATE_INVALID', 'NAVIGATION_TLS_FAILED'],
+  ]);
+  const nativeNavigationFailures = new WeakMap();
+  function nativeNavigationFailure(error) {
+    let code;
+    try {
+      if (typeof error === 'object' && error !== null) {
+        const descriptor = Object.getOwnPropertyDescriptor(error, 'code');
+        if (descriptor && Object.hasOwn(descriptor, 'value')) code = navigationFailureCodes.get(descriptor.value);
+      }
+    } catch {
+      // An unexpected error shape grants no diagnostic classification.
+    }
+    const guarded = new ClientGuardError('Native browser navigation rejected; raw detail redacted');
+    nativeNavigationFailures.set(guarded, code ?? 'NAVIGATION_NATIVE_REJECTED');
+    return guarded;
+  }
 
   function serializePageParams(method, raw) {
     const params = Object.create(null);
@@ -367,18 +419,30 @@
     ) return undefined;
     return root;
   }
-  function readSessionRoot(doc, sidebar) {
-    const sessionId = sidebar?.mounted?.getSnapshot?.();
+  // Sidebar selection stores can change before the keyed SessionView commits.
+  // Treat only the official inner panel's collapsed ARIA marker as chrome,
+  // never the outer SessionView's hidden state or a hidden ancestor.
+  const hiddenSession = '[hidden], [aria-hidden="true"]';
+  function presentedSessionRoot(doc, sessionId, allowCollapsed = false) {
     const root = requestedSessionRoot(doc, sessionId);
-    if (
-      !root ||
-      Array.from(doc.querySelectorAll('[data-sidebar-right-session]')).some(
-        (e) =>
-          e.dataset?.sidebarRightSession === sessionId &&
-          (e.hidden || e.closest('[hidden], [aria-hidden="true"]')),
-      )
-    ) return undefined;
+    if (!root || root.hidden || root.closest(hiddenSession)) return undefined;
+    for (const marker of doc.querySelectorAll('[data-sidebar-right-session]')) {
+      if (marker === root || marker.dataset?.sidebarRightSession !== sessionId) continue;
+      if (marker.hidden) return undefined;
+      const hiddenBy = marker.closest(hiddenSession);
+      if (!hiddenBy) continue;
+      if (
+        !allowCollapsed || hiddenBy !== marker ||
+        !['push', 'fullscreen'].includes(marker.dataset.sidebarRightPanel) ||
+        marker.dataset.sidebarRightOpen !== undefined ||
+        marker.getAttribute?.('aria-hidden') !== 'true' ||
+        !marker.parentElement || marker.parentElement.closest(hiddenSession)
+      ) return undefined;
+    }
     return root;
+  }
+  function readSessionRoot(doc, sidebar) {
+    return presentedSessionRoot(doc, sidebar?.mounted?.getSnapshot?.());
   }
   function readSessionId(doc, sidebar) {
     return readSessionRoot(doc, sidebar)?.dataset.sidebarRightSession;
@@ -405,6 +469,23 @@
     // Only this existing-guest loadURL path can mint a NAV capability. Keep the
     // immutable provenance and actual invocation state private, not on receipts.
     const navigationCapsules = new WeakMap();
+    // Acknowledging the single cold address submission is not native completion.
+    // Keep its exact tab and target origin gated until a new status observation.
+    const coldSubmissions = new Map();
+    const coldSubmitReceipts = new WeakSet();
+    const coldNoticeResults = new WeakSet();
+    const coldStatus = (item, status, opened = false) => {
+      const value = Object.freeze({
+        status,
+        sessionId: item.sessionId,
+        tabId: item.tabId,
+        id: item.tabId,
+        ...(status === 'navigation_pending' ? { executed: false } : { ready: false }),
+        ...(opened ? { opened: true } : {}),
+      });
+      coldNoticeResults.add(value);
+      return value;
+    };
     const captureCapsules = new WeakMap();
     // Fixed local visibility labels only; public error fields cannot mint one.
     const captureVisibilityFailures = new WeakMap();
@@ -480,6 +561,7 @@
     const owned = new Map();
     const ownedKey = (sessionId, tabId) => JSON.stringify([sessionId, tabId]);
     const activeTabIds = new Map();
+    const pageObservationAnchors = new WeakMap();
     const known = new Map();
     const deniedAppOrigins = new Set();
     const deniedLoopbackPorts = new Set();
@@ -581,13 +663,18 @@
       if (worker && worker.root !== root) throw new ClientGuardError('Target session ownership root was replaced');
       return root;
     };
+    const presentationFor = (sessionId) => {
+      const root = workers.get(sessionId)?.root;
+      return root !== undefined && presentedSessionRoot(doc, sessionId, true) === root;
+    };
     const foreground = (sessionId) => {
-      const root = sessionGuard(sessionId);
+      sessionGuard(sessionId);
       return (
-        readSessionRoot(doc, sidebar) === root &&
+        sidebar?.mounted?.getSnapshot?.() === sessionId &&
         (uiSession === undefined ||
           uiSession.adapter?.current?.getSnapshot?.()?.key === sessionId) &&
-        (layout === undefined || layout.panelInfo?.getSnapshot?.()?.activePanelId === null)
+        (layout === undefined || layout.panelInfo?.getSnapshot?.()?.activePanelId === null) &&
+        presentationFor(sessionId)
       );
     };
     const pruneRetiredPanels = () => {
@@ -705,6 +792,7 @@
     const stateFor = (sessionId) => {
       const worker = workers.get(sessionId);
       return Object.freeze({
+        coldNavigationPending: coldSubmissions.has(sessionId),
         stopped: stopped || lifetime.signal.aborted,
         panelId: worker?.panelId,
         generationId: worker?.generationId,
@@ -1089,6 +1177,7 @@
         const cap = navigationCapsules.get(receipt);
         const proof = cap?.proof;
         const state = cap?.state;
+        const anchor = proof?.statusContinuation ? pageObservationAnchors.get(receipt) : undefined;
         const item = proof?.item;
         const element = proof?.element;
         const root = proof?.root;
@@ -1130,6 +1219,8 @@
             state?.invoked !== true ||
             state.pending !== false ||
             state.settled !== true ||
+            (proof.statusContinuation && (!anchor || anchor.item !== item || anchor.element !== element ||
+              pageObservationAnchors.get(receipt) !== anchor || state.fulfilled !== true)) ||
             proof.receipt !== receipt ||
             proof.worker !== worker ||
             proof.generationId !== input.generationId ||
@@ -1268,6 +1359,10 @@
           metadata();
           return value;
         };
+        if (anchor) {
+          anchoredGuest(anchor);
+          if (native('getWebContentsId') !== anchor.guestId) deny('PROOF_UNAVAILABLE');
+        }
         const nativeURL = native('getURL');
         if (
           typeof nativeURL !== 'string' ||
@@ -1281,6 +1376,10 @@
         // A final getURL can observe a same-URL reload whose native loading
         // transition has not yet delivered a renderer revision event.
         if (native('isLoading') !== false) deny('PROOF_UNAVAILABLE');
+        if (anchor) {
+          if (native('getWebContentsId') !== anchor.guestId) deny('PROOF_UNAVAILABLE');
+          anchoredGuest(anchor);
+        }
         local();
         if (done) return done.ack;
         const snapshot =
@@ -1371,6 +1470,8 @@
         generationId: worker.generationId,
         commandId: command.id,
         method: command.method,
+        statusContinuation: command.method === 'navigate' && command.sensitive === false &&
+          command.statusContinuation === STATUS_CONTINUATION_POLICY,
         originalDeadlineAt: command.deadlineAt,
         readPolicy: undefined,
         waitProof: undefined,
@@ -1675,7 +1776,7 @@
       item.occurrence = occurrence;
       return bodies[0];
     };
-    const viewFor = (item) => {
+    const viewFor = (item, allowMissing = false) => {
       const body = bodyFor(item);
       const root = sessionGuard(item.sessionId);
       const views = Array.from(body.querySelectorAll(GUEST_SELECTOR)).filter(
@@ -1684,8 +1785,99 @@
           e.closest('[data-sidebar-right-tab]') === body &&
           sessionRootFor(e, item.sessionId) === root,
       );
-      if (views.length !== 1) throw new ClientGuardError('Owned native webview is unavailable; navigate this tab first');
+      if (views.length === 0) {
+        if (allowMissing) return undefined;
+        throw new ClientGuardError('Owned native webview is unavailable; navigate this tab first');
+      }
+      if (views.length !== 1) throw new ClientGuardError('Owned native webview identity is ambiguous');
+      if (item.firstGuest && item.firstGuest !== views[0]) throw new ClientGuardError('Owned native webview was replaced; do not adopt its replacement');
+      item.firstGuest = views[0];
       return views[0];
+    };
+    // Read-only twin of bodyFor/viewFor: verifies already pinned objects, never adopts one.
+    const anchoredGuest = ({ item, root, body, occurrence, element, contentId }) => {
+      membership(item);
+      const rows = inventory().filter((r) => r.sessionId === item.sessionId && r.tabId === item.tabId);
+      const bodies = Array.from(root.querySelectorAll('[data-sidebar-right-tab]')).filter((entry) =>
+        entry.dataset.sidebarRightTab === item.tabId && String(entry.tagName).toLowerCase() === 'div' &&
+        sessionRootFor(entry, item.sessionId) === root);
+      if (rows.length !== 1 || rows[0].kind !== 'browser' || rows[0].contentId !== contentId ||
+          item.root !== root || item.contentId !== contentId || item.firstGuest !== element ||
+          item.occurrence !== occurrence || bodies.length !== 1 || bodies[0] !== body ||
+          body.isConnected !== true || body.dataset.sidebarRightOccurrence !== occurrence) throw unmounted();
+      const views = Array.from(body.querySelectorAll(GUEST_SELECTOR)).filter((entry) =>
+        entry.isConnected === true && entry.closest('[data-sidebar-right-tab]') === body &&
+        sessionRootFor(entry, item.sessionId) === root);
+      if (views.length !== 1 || views[0] !== element) throw unmounted();
+    };
+    const nativeObservationCall = (anchor, guard, method) => {
+      guard();
+      anchoredGuest(anchor);
+      const invoke = anchor.element[method];
+      if (typeof invoke !== 'function') throw unmounted();
+      guard();
+      anchoredGuest(anchor);
+      const result = Reflect.apply(invoke, anchor.element, []);
+      anchoredGuest(anchor);
+      guard();
+      return result;
+    };
+    const anchorPageObservation = (item, element, receipt) => {
+      try {
+        const anchor = { item, element, root: item.root, body: bodyFor(item), occurrence: item.occurrence, contentId: item.contentId };
+        const guestId = nativeObservationCall(anchor, () => checkReceipt(receipt), 'getWebContentsId');
+        if (!Number.isSafeInteger(guestId) || guestId <= 0) return undefined;
+        const saved = Object.freeze({ ...anchor, guestId });
+        pageObservationAnchors.set(receipt, saved);
+        return saved;
+      } catch {
+        // Optional observation evidence cannot weaken the existing action's admission.
+        checkReceipt(receipt);
+        return undefined;
+      }
+    };
+    const sampleNativePage = (anchor, guard) => {
+      const read = (method) => nativeObservationCall(anchor, guard, method);
+      const { element, guestId, item } = anchor;
+      const unavailable = () => ({ tabId: item.tabId, phase: 'unavailable', origin: null });
+      if (read('getWebContentsId') !== guestId) throw unmounted();
+      const state = known.get(element);
+      const revision = state?.revision;
+      const before = read('getURL');
+      const loading = read('isLoading');
+      const after = read('getURL');
+      if (read('isLoading') !== loading || read('getWebContentsId') !== guestId ||
+          known.get(element) !== state || state?.revision !== revision || before !== after || typeof loading !== 'boolean') return unavailable();
+      if (before === '' || initialBlankURL(before)) return { tabId: item.tabId, phase: loading ? 'loading' : 'blank', origin: null };
+      if (before === 'chrome-error://chromewebdata/' || before === 'chrome-error://chromewebdata') return { tabId: item.tabId, phase: loading ? 'loading' : 'failed', origin: null };
+      try {
+        if (typeof before !== 'string' || before.length > 8192) return unavailable();
+        const { origin } = new URL(admittedPageURL(before));
+        return { tabId: item.tabId, phase: loading ? 'loading' : 'ready', origin };
+      } catch {
+        return unavailable();
+      }
+    };
+    const observeBlockedPageFor = (sessionId, input, signal) => {
+      const worker = workers.get(sessionId);
+      if (!worker || worker.panelId !== input.panelId || worker.generationId !== input.generationId ||
+          worker.continuationEpoch !== input.continuationEpoch) return undefined;
+      const { receipt } = worker;
+      const anchor = pageObservationAnchors.get(receipt);
+      if (!anchor || receipt.commandId !== input.commandId ||
+          (input.tabId !== null && anchor.item.tabId !== input.tabId)) return undefined;
+      const guard = () => {
+        if (signal?.aborted || stopped || lifetime.signal.aborted || worker.retired || !currentReceipt(receipt) ||
+            worker.root !== anchor.root || worker.continuationEpoch !== input.continuationEpoch ||
+            (!worker.quarantined && !receipt.outcomeUnknown && Date.now() < receipt.deadlineAt)) throw unmounted();
+      };
+      try {
+        const page = sampleNativePage(anchor, guard);
+        guard();
+        return { ...input, ok: true, page };
+      } catch {
+        return undefined;
+      }
     };
     const guardViewIdentity = (item, element, receipt) => {
       if (receipt) checkReceipt(receipt);
@@ -1721,30 +1913,126 @@
       if (unavailable) throw new PageAdmissionError('Current browser URL is unavailable');
       return admittedPageURL(value);
     };
-    const waitForNavigationPage = async (
+    const readinessDeadline = (receipt) => Math.min(Date.now() + waitLimitMs, receipt.deadlineAt);
+    // Once a navigation has been issued, observe that attempt within the
+    // original Host deadline, not a second, shorter mount/readiness limit.
+    const navigationDeadline = (receipt) =>
+      (receipt.originalDeadlineAt === undefined ? readinessDeadline(receipt) : receipt.deadlineAt);
+    // Wake only the original observation. A DOM mutation or Electron event is
+    // not evidence of readiness, provenance, or native settlement.
+    const waitForNavigationCondition = async (item, body, element, receipt, deadline, probe, message) => {
+      const sample = () => {
+        checkReceipt(receipt);
+        if (Date.now() >= deadline) throw new ClientGuardError(message);
+        if (bodyFor(item) !== body) throw new ClientGuardError('Owned browser tab body was replaced during navigation');
+        if (element) guardViewIdentity(item, element, receipt);
+        const value = probe();
+        checkReceipt(receipt);
+        if (Date.now() >= deadline) throw new ClientGuardError(message);
+        return value;
+      };
+      checkReceipt(receipt);
+      const Observer = element === undefined ? globalThis.MutationObserver : undefined;
+      const add = element?.addEventListener;
+      const remove = element?.removeEventListener;
+      const hasEvents = typeof add === 'function' && typeof remove === 'function';
+      if (typeof Observer !== 'function' && !hasEvents) {
+        for (;;) {
+          const value = sample();
+          if (value !== undefined) return value;
+          await receiptSleep(receipt, Math.min(25, deadline - Date.now()));
+        }
+      }
+      return new Promise((resolve, reject) => {
+        let timer;
+        let observer;
+        let queued = false;
+        let done = false;
+        const attached = [];
+        const finish = (ok, value) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          lifetime.signal.removeEventListener('abort', abortWait);
+          observer?.disconnect();
+          for (const name of attached) remove.call(element, name, wake);
+          if (ok) resolve(value);
+          else reject(value);
+        };
+        const abortWait = () => finish(false, new ClientGuardError('Browser driver stopped'));
+        const recheck = () => {
+          if (done) return;
+          try {
+            const result = sample();
+            if (result !== undefined) finish(true, result);
+          } catch (error) {
+            finish(false, error);
+          }
+        };
+        const wake = () => {
+          if (done || queued) return;
+          queued = true;
+          Promise.resolve().then(() => {
+            queued = false;
+            recheck();
+          });
+        };
+        const poll = () => {
+          recheck();
+          if (!done) timer = setTimeout(poll, Math.max(0, Math.min(25, deadline - Date.now())));
+        };
+        try {
+          checkReceipt(receipt);
+          if (bodyFor(item) !== body) throw new ClientGuardError('Owned browser tab body was replaced during navigation');
+          if (element) guardViewIdentity(item, element, receipt);
+          lifetime.signal.addEventListener('abort', abortWait, { once: true });
+          if (typeof Observer === 'function') {
+            observer = new Observer(wake);
+            observer.observe(body, { childList: true, subtree: true });
+          }
+          if (hasEvents) {
+            for (const name of NAVIGATION_WAKE_EVENTS) {
+              add.call(element, name, wake);
+              attached.push(name);
+            }
+          }
+          // Subscribe before sampling so a fast commit cannot disappear between
+          // checking and subscribing. The single fallback timer is cancellable.
+          poll();
+        } catch (error) {
+          finish(false, error);
+        }
+      });
+    };
+    const waitForNavigationPage = (
       item,
+      body,
       element,
       receipt,
-      allowInitialBlank = false,
-      onReady,
+      allowInitialBlank,
+      deadline,
+    ) => waitForNavigationCondition(item, body, element, receipt, deadline, () => {
+      const url = bootstrapPageURL(item, element, receipt);
+      if (url === undefined || (!allowInitialBlank && initialBlankURL(url))) return undefined;
+      if (!allowInitialBlank) {
+        let loading;
+        try {
+          loading = readNative(receipt, element, 'isLoading');
+        } catch (error) {
+          if (error instanceof ClientGuardError) throw error;
+          return undefined; // Electron can still be attaching its real guest.
+        }
+        if (loading !== false) return undefined;
+      }
+      return url;
+    }, 'Owned native browser did not become ready with an admitted HTTP(S) page');
+    const waitFor = async (
+      sessionId,
+      check,
+      message,
+      receipt,
+      deadline = readinessDeadline(receipt),
     ) => {
-      const deadline = Math.min(Date.now() + waitLimitMs, receipt.deadlineAt);
-      do {
-        checkReceipt(receipt);
-        const url = bootstrapPageURL(item, element, receipt);
-        checkReceipt(receipt);
-        if (url !== undefined && (allowInitialBlank || !initialBlankURL(url))) return onReady ? onReady() : element;
-        await receiptSleep(receipt, 25);
-        checkReceipt(receipt);
-        guardViewIdentity(item, element, receipt);
-      } while (Date.now() < deadline);
-      checkReceipt(receipt);
-      throw new ClientGuardError(
-        'Owned native browser did not become ready with an admitted HTTP(S) page',
-      );
-    };
-    const waitFor = async (sessionId, check, message, receipt) => {
-      const deadline = Math.min(Date.now() + waitLimitMs, receipt.deadlineAt);
       do {
         checkReceipt(receipt);
         sessionGuard(sessionId);
@@ -1803,6 +2091,8 @@
           sessionRootFor(e, item.sessionId) === root,
       );
       if (labels.length !== 1) throw new ClientGuardError('Exact owned tab title is unavailable');
+      const titleOccurrence = labels[0].dataset.sidebarRightOccurrence;
+      if (titleOccurrence !== undefined && titleOccurrence !== item.occurrence) throw new ClientGuardError('Owned browser tab title occurrence changed');
       const control = labels[0].closest('[role="tab"], [data-dockkit-tab]');
       if (
         !control ||
@@ -1810,6 +2100,7 @@
         (control.dataset?.dockkitTab !== undefined && control.dataset.dockkitTab !== item.tabId)
       ) throw new ClientGuardError('Owned tab control identity mismatch');
       const { click } = control;
+      if (!foreground(item.sessionId)) return false;
       checkReceipt(receipt);
       click.call(control);
       checkReceipt(receipt);
@@ -1844,7 +2135,7 @@
       }
       return admittedPageURL(url.href);
     };
-    const createOwned = async (sessionId, url, receipt) => {
+    const createOwned = async (sessionId, receipt) => {
       checkReceipt(receipt);
       const root = sessionGuard(sessionId);
       // keepMounted preserves visited bodies only. Never leave a half-created
@@ -1857,14 +2148,11 @@
           .filter((row) => row.sessionId === sessionId)
           .map((row) => row.tabId),
       );
-      const address = url === undefined ? undefined : checkedAddress(url);
       const visible = foreground(sessionId);
       checkReceipt(receipt);
       if (!visible) throw unmounted();
-      openTabIn.call(sidebar, sessionId, 'browser', {
-        revealIfOpened: false,
-        ...(address === undefined ? {} : { params: { url: address } }),
-      });
+      // Never put a target in an open-time URL: that starts an untracked load.
+      openTabIn.call(sidebar, sessionId, 'browser', { revealIfOpened: false });
       checkReceipt(receipt);
       sessionGuard(sessionId);
       const added = inventory().filter(
@@ -1900,16 +2188,13 @@
         return item;
       }
       if (command.method === 'tabClose' || command.method === 'tabActivate') throw new ClientGuardError('There is no owned browser tab to close or activate');
-      item = await createOwned(
-        command.sessionId,
-        command.method === 'navigate' ? command.params?.url : undefined,
-        receipt,
-      );
+      if (command.method === 'navigate') checkedAddress(command.params?.url);
+      item = await createOwned(command.sessionId, receipt);
       checkReceipt(receipt);
       membership(item);
       return item;
     };
-    const describeGuest = (item, receipt) => {
+    const describeGuest = (item, receipt, statusOnly = false) => {
       checkReceipt(receipt);
       membership(item);
       bodyFor(item);
@@ -1949,6 +2234,7 @@
         };
       }
       checkReceipt(receipt);
+      if (statusOnly) anchorPageObservation(item, view, receipt);
       const url = bootstrapPageURL(item, view, receipt);
       if (url === undefined || initialBlankURL(url)) {
         return {
@@ -1963,8 +2249,8 @@
       guardView(item, view, undefined, receipt);
       return {
         ...metadata,
-        url: currentPageURL(view, receipt),
-        title: readNative(receipt, view, 'getTitle'),
+        url: statusOnly ? new URL(url).origin : currentPageURL(view, receipt),
+        title: statusOnly ? '' : readNative(receipt, view, 'getTitle'),
         canGoBack: readNative(receipt, view, 'canGoBack'),
         canGoForward: readNative(receipt, view, 'canGoForward'),
         loading: readNative(receipt, view, 'isLoading'),
@@ -2027,6 +2313,8 @@
         policyVersion: NAVIGATION_POLICY,
         origin: new URL(url).origin,
         tabId: item.tabId,
+        ...(receipt.statusContinuation && pageObservationAnchors.get(receipt)
+          ? { statusContinuation: STATUS_CONTINUATION_POLICY } : {}),
       });
       // Transport settlement is not loadURL settlement. A separate private state
       // below is the sole authority for that exact invocation.
@@ -2070,16 +2358,65 @@
         occurrence: item.occurrence,
         tabId: item.tabId,
         origin: payload.origin,
+        statusContinuation: payload.statusContinuation === STATUS_CONTINUATION_POLICY,
         deadlineAt: receipt.deadlineAt,
         originalDeadlineAt: receipt.originalDeadlineAt,
       });
       const cap = Object.freeze({
         proof,
-        state: { invoked: false, pending: false, settled: false },
+        state: { invoked: false, pending: false, settled: false, fulfilled: false },
         guard,
       });
       navigationCapsules.set(receipt, cap);
       return cap;
+    };
+    // This is a NEW read-only sample of the current native document, not proof
+    // that the old load finished, not a late result, and not NAV continuation.
+    const observeColdPage = (pending, receipt, requested) => {
+      const { item, body, occurrence, origin } = pending;
+      const waiting = () => coldStatus(item, 'navigation_pending');
+      if (requested !== undefined && requested !== item.tabId) return waiting();
+      const identity = () => {
+        checkReceipt(receipt);
+        if (coldSubmissions.get(item.sessionId) !== pending || activeTabIds.get(item.sessionId) !== item.tabId ||
+            item.occurrence !== occurrence || bodyFor(item) !== body) throw new ClientGuardError('Cold navigation tab body or occurrence changed');
+        return viewFor(item, true);
+      };
+      try {
+        const element = identity();
+        if (!element || (pending.element && pending.element !== element)) return waiting();
+        pending.element ??= element; // Never adopt a second guest for this observation.
+        const native = (method) => {
+          if (identity() !== element) throw new ClientGuardError('Cold navigation guest replaced');
+          const invoke = element[method];
+          if (typeof invoke !== 'function' || identity() !== element) throw new ClientGuardError('Cold navigation guest replaced or API unavailable');
+          const value = Reflect.apply(invoke, element, []);
+          if (identity() !== element) throw new ClientGuardError('Cold navigation guest replaced');
+          return value;
+        };
+        const checkedURL = () => {
+          const value = native('getURL');
+          if (typeof value !== 'string') throw new ClientGuardError('Cold navigation has no native URL');
+          return admittedPageURL(value);
+        };
+        const guestId = native('getWebContentsId');
+        if (!Number.isSafeInteger(guestId) || guestId <= 0 || (pending.guestId && pending.guestId !== guestId)) return waiting();
+        pending.guestId ??= guestId;
+        const url = checkedURL();
+        if (new URL(url).origin !== origin || native('isLoading') !== false ||
+            checkedURL() !== url || native('isLoading') !== false ||
+            native('getWebContentsId') !== guestId) return waiting();
+        checkReceipt(receipt);
+        item.hasNavigated = true;
+        coldSubmissions.delete(item.sessionId);
+        // A freshly observed same-origin document may now receive new explicit
+        // commands. The first command's acknowledged result remains unchanged.
+        return { sessionId: item.sessionId, tabId: item.tabId, url: origin, title: '', loading: false };
+      } catch {
+        // A stop/expired Host receipt must still take the old fail-closed path.
+        checkReceipt(receipt);
+        return waiting();
+      }
     };
     const navigate = async (item, raw, receipt) => {
       checkReceipt(receipt);
@@ -2087,122 +2424,133 @@
       await reveal(item, receipt);
       checkReceipt(receipt);
       membership(item);
-      let element;
-      try {
-        element = viewFor(item);
-      } catch {
-        // An uninitialized owned tab can use only the guarded address form below.
-      }
+      const body = bodyFor(item);
+      const element = viewFor(item, true);
       checkReceipt(receipt);
       if (!element) {
-        if (!foreground(item.sessionId)) throw unmounted();
-        const body = bodyFor(item);
-        const forms = Array.from(body.querySelectorAll('form')).filter(
-          (form) => form.querySelectorAll('input').length === 1,
-        );
-        if (forms.length !== 1) throw new ClientGuardError('Official browser address form is unavailable');
-        const input = forms[0].querySelector('input');
+        if (!foreground(item.sessionId) || item.firstGuest || item.hasNavigated === true) throw unmounted();
+        const addressControls = () => {
+          const forms = Array.from(body.querySelectorAll('form')).filter(
+            (form) => form.querySelectorAll('input').length === 1,
+          );
+          if (forms.length !== 1) throw new ClientGuardError('Official browser address form is unavailable');
+          const form = forms[0];
+          const input = form.querySelector('input');
+          if (!input || form.isConnected === false || input.isConnected === false ||
+              ('form' in input && input.form !== form) ||
+              (typeof form.closest === 'function' && form.closest('[data-sidebar-right-tab]') !== body)) {
+            throw new ClientGuardError('Official browser address form identity changed');
+          }
+          return { form, input };
+        };
+        const { form, input } = addressControls();
         const setter = Object.getOwnPropertyDescriptor(
           globalThis.HTMLInputElement?.prototype ?? {},
           'value',
         )?.set;
-        const submit = forms[0].requestSubmit;
+        const submit = form.requestSubmit;
         const { dispatchEvent } = input;
-        if (!setter || typeof submit !== 'function') throw new ClientGuardError('Official browser address input API is unavailable');
+        if (!setter || typeof submit !== 'function' || typeof dispatchEvent !== 'function') throw new ClientGuardError('Official browser address input API is unavailable');
         checkReceipt(receipt);
         setter.call(input, url);
         checkReceipt(receipt);
         dispatchEvent.call(input, new Event('input', { bubbles: true }));
         await receiptSleep(receipt, 0);
         checkReceipt(receipt);
-        membership(item);
-        bodyFor(item);
+        if (bodyFor(item) !== body || !foreground(item.sessionId)) throw new ClientGuardError('Owned browser address form no longer has its original foreground and body');
+        const latest = addressControls();
+        if (latest.form !== form || latest.input !== input || input.value !== url || viewFor(item, true) !== undefined) throw new ClientGuardError('Owned browser address form or guest changed before submit');
+        const target = new URL(url);
+        const pending = { item, body, occurrence: item.occurrence, origin: target.origin, element: undefined, guestId: undefined };
         checkReceipt(receipt);
-        submit.call(forms[0]);
-        checkReceipt(receipt);
-        element = await waitFor(
-          item.sessionId,
-          () => viewFor(item),
-          'Native sidebar did not create its owned webview',
-          receipt,
-        );
-        checkReceipt(receipt);
-        await waitForNavigationPage(item, element, receipt);
-        checkReceipt(receipt);
-        guardView(item, element, undefined, receipt);
-      } else {
-        // Only this existing-guest branch is eligible for NAV admission. The
-        // cold official address-form path deliberately never mints this proof.
-        await waitForNavigationPage(item, element, receipt, true, async () => {
-          const { loadURL } = element;
-          guardViewIdentity(item, element, receipt);
-          if (typeof loadURL !== 'function') throw new ClientGuardError('Native browser navigation API is unavailable');
-          const cap =
-            typeof bridge.beginNavigation === 'function'
-              ? await admitNavigation(item, element, url, receipt)
-              : undefined;
+        if (coldSubmissions.has(item.sessionId)) throw new ClientGuardError('Cold navigation is already awaiting observation');
+        coldSubmissions.set(item.sessionId, pending);
+        coldSubmitReceipts.add(receipt);
+        try {
+          submit.call(form);
           checkReceipt(receipt);
+          if (bodyFor(item) !== body || item.occurrence !== pending.occurrence) throw new ClientGuardError('Owned browser address form was replaced during submit');
+          checkReceipt(receipt);
+          activeTabIds.set(item.sessionId, item.tabId);
+        } catch (error) {
+          // A throwing or late submit can still have issued the navigation.
+          quarantine(receipt);
+          throw error;
+        }
+        // Terminate this command on the known submission, not on a page load or
+        // renderer event. A lost/late settlement still follows the old quarantine.
+        return coldStatus(item, 'navigation_submitted');
+      } else {
+        // Only an exact existing-guest loadURL call can mint a NAV continuation.
+        await waitForNavigationPage(item, body, element, receipt, true, readinessDeadline(receipt));
+        anchorPageObservation(item, element, receipt);
+        const guard = () => {
+          checkReceipt(receipt);
+          if (bodyFor(item) !== body) throw new ClientGuardError('Owned browser tab body was replaced during navigation');
           guardViewIdentity(item, element, receipt);
-          return observeNative(receipt, 'navigation', () => {
-            checkReceipt(receipt);
-            guardViewIdentity(item, element, receipt);
-            if (cap) {
-              cap.guard();
-              if (
-                navigationCapsules.get(receipt) !== cap ||
-                known.get(element) !== cap.proof.knownState ||
-                item.root !== cap.proof.root ||
-                item.contentId !== cap.proof.contentId ||
-                item.occurrence !== cap.proof.occurrence
-              ) throw new ClientGuardError('Navigation invocation proof changed');
-            }
-            const state = cap?.state;
+        };
+        guard();
+        const { loadURL } = element;
+        if (typeof loadURL !== 'function') throw new ClientGuardError('Native browser navigation API is unavailable');
+        const cap =
+          typeof bridge.beginNavigation === 'function'
+            ? await admitNavigation(item, element, url, receipt)
+            : undefined;
+        await observeNative(receipt, 'navigation', () => {
+          guard();
+          if (cap) {
+            cap.guard();
+            if (
+              navigationCapsules.get(receipt) !== cap ||
+              known.get(element) !== cap.proof.knownState ||
+              item.root !== cap.proof.root ||
+              item.contentId !== cap.proof.contentId ||
+              item.occurrence !== cap.proof.occurrence
+            ) throw new ClientGuardError('Navigation invocation proof changed');
+          }
+          const state = cap?.state;
+          if (cap?.proof.statusContinuation) {
+            const anchor = pageObservationAnchors.get(receipt);
+            if (!anchor || nativeObservationCall(anchor, guard, 'getWebContentsId') !== anchor.guestId) throw unmounted();
+            cap.guard();
+          }
+          if (state) {
+            state.invoked = true;
+            state.pending = true;
+            state.settled = false;
+          }
+          const settled = () => {
             if (state) {
-              state.invoked = true;
-              state.pending = true;
-              state.settled = false;
+              state.pending = false;
+              state.settled = true;
             }
-            const settled = () => {
-              if (state) {
-                state.pending = false;
-                state.settled = true;
-              }
-            };
-            try {
-              return Promise.resolve(loadURL.call(element, url)).then(
-                (value) => {
-                  settled();
-                  return value;
-                },
-                (error) => {
-                  settled();
-                  throw error;
-                },
-              );
-            } catch (error) {
-              settled();
-              throw error;
-            }
-          });
+          };
+          try {
+            return Promise.resolve(loadURL.call(element, url)).then(
+              (value) => {
+                if (state) state.fulfilled = true;
+                settled();
+                return value;
+              },
+              (error) => {
+                settled();
+                throw nativeNavigationFailure(error);
+              },
+            );
+          } catch (error) {
+            settled();
+            throw nativeNavigationFailure(error);
+          }
         });
-        checkReceipt(receipt);
-        await waitForNavigationPage(item, element, receipt);
-        checkReceipt(receipt);
-        guardView(item, element, undefined, receipt);
       }
-      await waitFor(
-        item.sessionId,
-        () => {
-          guardView(item, element, undefined, receipt);
-          return !readNative(receipt, element, 'isLoading');
-        },
-        'Owned browser page did not finish navigation',
-        receipt,
-      );
+      await waitForNavigationPage(item, body, element, receipt, false, navigationDeadline(receipt));
       checkReceipt(receipt);
+      if (bodyFor(item) !== body) throw new ClientGuardError('Owned browser tab body was replaced during navigation');
       guardView(item, element, undefined, receipt);
+      const result = describeGuest(item, receipt);
+      if (!result.url || result.loading !== false) throw new ClientGuardError('Owned native browser readiness changed before settlement');
       item.hasNavigated = true;
-      return describeGuest(item, receipt);
+      return result;
     };
     /** Only fixed stage/type labels escape; never native/page exception messages or arbitrary error names. */
     const captureFailure = (stage, error) => {
@@ -2293,6 +2641,7 @@
           item.occurrence !== occurrence
         ) deny('PROOF_UNAVAILABLE');
         if (worker.quarantined) deny('OUTCOME_UNKNOWN');
+        if (coldSubmissions.has(sessionId)) deny('CAPTURE_UNAVAILABLE');
         if (receipt) {
           if (receipt.worker !== worker || receipt.generationId !== generationId) deny('PROOF_UNAVAILABLE');
           checkReceipt(receipt);
@@ -2462,7 +2811,11 @@
             call(node, 'closest', '[data-sidebar-right-tab]') === body &&
             rootFor(node) === root,
         );
-        if (views.length !== 1 || (element && element !== views[0])) deny('CAPTURE_UNAVAILABLE');
+        if (
+          views.length !== 1 ||
+          (element && element !== views[0]) ||
+          (item.firstGuest && item.firstGuest !== views[0])
+        ) deny('CAPTURE_UNAVAILABLE');
         element ??= views[0];
         presentation();
         const current = roots();
@@ -3033,6 +3386,7 @@
       const element = viewFor(item);
       const { revision } = track(element, receipt);
       guardView(item, element, revision, receipt);
+      anchorPageObservation(item, element, receipt);
       const nativeURL = currentPageURL(element, receipt);
       const nativeOrigin = new URL(nativeURL).origin;
       const guard = () => {
@@ -3190,9 +3544,11 @@
       try {
         const value = await dispatchAdmitted(command, expectedSession, waiting, receipt);
         checkResultReceipt(receipt, value);
+        if (['navigation_submitted', 'navigation_pending'].includes(value?.status) && !coldNoticeResults.has(value)) throw new ClientGuardError('Page returned a reserved cold navigation result');
         return value;
       } catch (error) {
         if (currentReceipt(receipt)) receipt.outcomeUnknown = true;
+        if (coldSubmitReceipts.has(receipt)) quarantine(receipt);
         throw error;
       } finally {
         if (currentReceipt(receipt) && !worker.quarantined) receipt.phase = 'complete';
@@ -3210,6 +3566,20 @@
       checkReceipt(receipt);
       const { method } = command;
       if (method === 'health') return { alive: true, sessionId: expectedSession };
+      const pending = coldSubmissions.get(expectedSession);
+      if (pending) {
+        if (method === 'tabs') {
+          const items = Array.from(owned.values()).filter((item) => item.sessionId === expectedSession);
+          return {
+            tabs: items.map((item) => (item === pending.item
+              ? coldStatus(item, 'navigation_submitted')
+              : { id: item.tabId, tabId: item.tabId, sessionId: expectedSession })),
+          };
+        }
+        if (method === 'state') return observeColdPage(pending, receipt, command.params?.tabId ?? command.params?.id);
+        if (!pureCaptureCommand(command)) return coldStatus(pending.item, 'navigation_pending');
+        // The independent capture guard also refuses pending cold loads.
+      }
       const pageMethod = typeof method === 'string' && Object.hasOwn(PAGE_PARAMS, method);
       if (
         !pageMethod &&
@@ -3274,9 +3644,15 @@
         return { tabs };
       }
       if (method === 'tabNew') {
-        const item = await createOwned(expectedSession, command.params?.url, receipt);
+        const url = command.params?.url === undefined ? undefined : checkedAddress(command.params.url);
+        const item = await createOwned(expectedSession, receipt);
         checkReceipt(receipt);
         membership(item);
+        if (url !== undefined) {
+          const result = await navigate(item, url, receipt);
+          if (coldNoticeResults.has(result)) return coldStatus(item, 'navigation_submitted', true);
+          return { opened: true, ...result };
+        }
         await reveal(item, receipt);
         checkReceipt(receipt);
         membership(item);
@@ -3325,6 +3701,8 @@
         if (activeTabIds.get(expectedSession) === item.tabId) activeTabIds.delete(expectedSession);
         return { closed: true, tabId: item.tabId };
       }
+      if (method === 'navigate') return navigate(item, command.params?.url, receipt);
+      if (method === 'state') return describeGuest(item, receipt, true);
       await reveal(item, receipt);
       checkReceipt(receipt);
       membership(item);
@@ -3333,15 +3711,11 @@
         activeTabIds.set(expectedSession, item.tabId);
         return { activated: true, tabId: item.tabId };
       }
-      if (method === 'navigate') return navigate(item, command.params?.url, receipt);
-      if (method === 'state') {
-        const info = describeGuest(item, receipt);
-        if (!info.url) return info;
-      }
       const element = viewFor(item);
       checkReceipt(receipt);
       track(element, receipt);
       guardView(item, element, undefined, receipt);
+      anchorPageObservation(item, element, receipt);
       if (Object.hasOwn(GUEST_METHODS, method)) {
         const invoke = element[GUEST_METHODS[method]];
         guardView(item, element, undefined, receipt);
@@ -3386,7 +3760,7 @@
         result.status === 'waiting_for_session' &&
         result.code === 'SESSION_UNMOUNTED'
       ) throw new ClientGuardError('Owned page command returned a reserved native control result');
-      return method === 'state' ? { ...result, ...describeGuest(item, receipt) } : result;
+      return result;
     };
     const tick = async (sessionId = readSessionId(doc, sidebar), expectedWorker) => {
       if (stopped || lifetime.signal.aborted || !validSession(sessionId)) return;
@@ -3454,12 +3828,19 @@
           checkResultReceipt(receipt, value);
         } catch (error) {
           if (receipt) receipt.outcomeUnknown = true;
+          if (coldSubmitReceipts.has(receipt)) quarantine(receipt);
+          const navigationFailure =
+            command.method === 'navigate' && receipt && currentReceipt(receipt) &&
+            !worker.quarantined && !receipt.nativePending && Date.now() < receipt.deadlineAt
+              ? nativeNavigationFailures.get(error)
+              : undefined;
           outcome = {
             ok: false,
             error:
               error instanceof ClientGuardError
                 ? error.message
                 : 'Native browser command failed; details redacted',
+            ...(navigationFailure ? { navigationFailure } : {}),
           };
         }
         if (stopped || lifetime.signal.aborted) return;
@@ -3583,9 +3964,10 @@
       const worker = workers.get(sessionId);
       if (worker.executing) return { ok: false, code: 'DRIVER_BUSY' };
       if (worker.polling) {
-        if (typeof bridge.cancelPoll !== 'function') return { ok: false, code: 'CONTROL_UNAVAILABLE' };
+        // This POST may already be entering Host delivery. A local fetch abort
+        // cannot prove that it did not receive the newly queued health or page
+        // command. Leave the consumer attached; Host wakes its idle polls.
         worker.wakeRequested = true;
-        bridge.cancelPoll(worker.panelId);
       } else if (!worker.started) startWorker(worker);
       else if (worker.loopRunning || worker.busy) worker.wakeRequested = true;
       else schedule(worker, 0);
@@ -3604,6 +3986,7 @@
       retiredPanels.clear();
       operations.clear();
       owned.clear();
+      coldSubmissions.clear();
       activeTabIds.clear();
       known.clear();
       outerSignal?.removeEventListener('abort', abort);
@@ -3619,6 +4002,8 @@
       panelFor,
       nudge,
       stop,
+      observeBlockedPageFor,
+      presentationFor,
       resumeReadonlyFor,
       resumeNavigationFor,
       inspectCaptureFor,
@@ -3646,6 +4031,7 @@
       'SESSION_UNMOUNTED',
       'PROOF_UNAVAILABLE',
       'OUTCOME_UNKNOWN',
+      COLD_NAVIGATION_PENDING,
       'CAPTURE_NOT_VISIBLE',
       'CAPTURE_UNAVAILABLE',
       'CAPTURE_PENDING',
@@ -3739,6 +4125,29 @@
       origin: { type: 'string' },
       ready: { type: 'boolean', const: true },
       visible: { type: 'boolean', const: true },
+    };
+    const statusProperties = {
+      sessionId: { type: 'string' },
+      panelId: { type: 'string' },
+      generationId: { type: 'string' },
+      commandId: { type: 'string' },
+      continuationEpoch: { type: 'integer' },
+      requestId: { type: 'string' },
+      tabId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+    };
+    const statusAnswerProperties = {
+      ...statusProperties,
+      ok: { type: 'boolean', const: true },
+      page: {
+        type: 'object',
+        properties: {
+          tabId: { type: 'string' },
+          phase: { type: 'string', enum: STATUS_PHASES },
+          origin: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+        },
+        required: ['tabId', 'phase', 'origin'],
+        additionalProperties: false,
+      },
     };
     const waitForRequestAbort = (requestSignal) =>
       new Promise((resolve) => {
@@ -3917,6 +4326,24 @@
             },
           },
           {
+            name: 'observeBlockedPage',
+            description: 'Sample only the exact original native guest for one blocked status check; no navigation or continuation.',
+            inputSchema: {
+              type: 'object', properties: statusProperties, required: STATUS_INPUT_KEYS, additionalProperties: false,
+            },
+            outputSchema: {
+              oneOf: [
+                { type: 'object', properties: statusAnswerProperties, required: Object.keys(statusAnswerProperties), additionalProperties: false },
+                {
+                  type: 'object',
+                  properties: { ok: { type: 'boolean', const: false }, code: { type: 'string', enum: codes } },
+                  required: ['ok', 'code'],
+                  additionalProperties: false,
+                },
+              ],
+            },
+          },
+          {
             name: 'inspectCapture',
             description:
               'Inspect only an existing exact-owner logically visible native guest; never initialize or reveal a page. Logical checks do not prove GPU readiness.',
@@ -3955,6 +4382,22 @@
       async query(method, input, context) {
         try {
           const sessionId = context?.sessionId;
+          if (method === 'observeBlockedPage') {
+            const requestSignal = context?.signal;
+            const target = statusInput(input);
+            if (requestSignal?.aborted) return refusal('ABORTED');
+            let answer;
+            if (target?.sessionId === sessionId && !signal?.aborted &&
+                globalThis.dshDesktop?.protocolVersion === 1 && globalThis.dshDesktop.browser) {
+              answer = driver?.observeBlockedPageFor?.(sessionId, target, requestSignal);
+            }
+            if (!answer) {
+              // rc5 broadcasts this query; do not race the exact owner with a negative answer.
+              await waitForRequestAbort(requestSignal);
+              return refusal('ABORTED');
+            }
+            return requestSignal?.aborted ? refusal('ABORTED') : answer;
+          }
           if (method === 'inspectCapture') {
             if (!validSession(sessionId)) return refusal('SESSION_REQUIRED');
             const own = (key) =>
@@ -4074,6 +4517,7 @@
           if (
             typeof driver?.bindSession !== 'function' ||
             typeof driver?.stateFor !== 'function' ||
+            typeof driver?.presentationFor !== 'function' ||
             typeof driver?.panelFor !== 'function' ||
             typeof driver?.nudge !== 'function'
           ) return refusal('CONTROL_UNAVAILABLE');
@@ -4091,6 +4535,7 @@
             if (signal?.aborted || state?.stopped === true) return { code: 'DRIVER_STOPPED' };
             if (context.signal?.aborted) return { code: 'ABORTED' };
             if (state?.quarantined === true) return { code: 'OUTCOME_UNKNOWN' };
+            if (state?.coldNavigationPending === true) return { code: COLD_NAVIGATION_PENDING };
             if (globalThis.dshDesktop?.protocolVersion !== 1 || !globalThis.dshDesktop.browser) return { code: 'NATIVE_UNAVAILABLE' };
             if (
               !state ||
@@ -4108,7 +4553,8 @@
             const background =
               panel.activePanelId !== null ||
               uiSession.adapter.current.getSnapshot()?.key !== sessionId ||
-              sidebar.mounted.getSnapshot() !== sessionId;
+              sidebar.mounted.getSnapshot() !== sessionId ||
+              !driver.presentationFor(sessionId);
             return {
               state: driver.stateFor(sessionId),
               panelId,
