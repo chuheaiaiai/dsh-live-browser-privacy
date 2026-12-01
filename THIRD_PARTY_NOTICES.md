@@ -9,4 +9,4 @@ This is an **unofficial fork**. Reuse does not imply endorsement or authorship b
 
 [guanhaisen/dsh-agent-browser, commit `0ae65b5`](https://github.com/guanhaisen/dsh-agent-browser/tree/0ae65b549254e1870e49e140172177f2a2349afe) was an API/design reference for sidebar ownership and native screenshots. A targeted comparison did not establish reuse of a substantial expression from the referenced excerpts. If new third-party source is added, record the file scope and include the applicable copyright and full license notice before shipping it.
 
-The included notices cover the known upstream origins. This prerelease remains marked private until the publisher verifies the redistribution rights for local modifications and sets its own maintainer and repository metadata.
+The included notices cover the known upstream origins. The rights holder has authorized distribution of the local modifications in this release under MIT. The package retains `private: true` to prevent accidental npm publication.

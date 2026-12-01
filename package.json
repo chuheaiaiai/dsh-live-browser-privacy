@@ -5,6 +5,12 @@
   "description": "Unofficial privacy-focused fork of the DSH native-sidebar browser plugin. No arbitrary page scripts, local-file upload, or download listings.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chuheaiaiai/dsh-live-browser-privacy.git"
+  },
+  "homepage": "https://github.com/chuheaiaiai/dsh-live-browser-privacy#readme",
+  "bugs": { "url": "https://github.com/chuheaiaiai/dsh-live-browser-privacy/issues" },
   "keywords": ["dsh-plugin", "deepseek-harness", "browser", "privacy"],
   "upstream": {
     "repository": "https://github.com/c347087870/dsh-live-browser",

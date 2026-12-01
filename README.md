@@ -1,13 +1,15 @@
 # DSH 侧栏浏览器 · 隐私候选版
 
-## 最新已验证版：`0.3.0-privacy.3.rc5fix.4`
+## 已验证的安装包：`0.3.0-privacy.3.rc5fix.4`
 
-- [下载安装包](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/28eb056202c356ee663aadac0a839eef1adb4c95/dsh-live-browser-privacy-0.3.0-privacy.3.rc5fix.4.tgz) · [SHA-256](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/28eb056202c356ee663aadac0a839eef1adb4c95/SHA256SUMS.txt)。
-- 安装：下载 `.tgz`，在 Windows DSH Desktop → 插件 → 添加插件中使用其本机绝对路径。不要与社区原版同时启用。
+- [下载安装包](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/28eb056202c356ee663aadac0a839eef1adb4c95/dsh-live-browser-privacy-0.3.0-privacy.3.rc5fix.4.tgz) · [SHA-256](https://github.com/chuheaiaiai/dsh-live-browser-privacy/blob/28eb056202c356ee663aadac0a839eef1adb4c95/SHA256SUMS.txt)：`059632e4eab3d8c69dc2895439eee803e4fc29a00144f2f596026175e7a0406e`。
+- 安装：下载 `.tgz` 并核对摘要，在 Windows DSH Desktop → 插件 → 添加插件中使用其本机绝对路径。不要与社区原版同时启用。
 - 已在 DSH Desktop `0.2.2-rc.5` 实测：普通慢导航超时后，只复查一次原自有标签即可在页面就绪时继续新操作；旧结果仍未知，不刷新或重放。敏感操作及截图的确认仍保留。
 - 本仓 `main` 已包含本版源码；旧版本、标签和安装包归档继续保留。
 
 [English](README.en.md) · [数据与权限说明](PRIVACY.md) · [来源与许可](THIRD_PARTY_NOTICES.md)
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。这是对网页目录的授权，不代表官方认可或应用内上架。
 
 `dsh-live-browser-privacy@0.3.0-privacy.3.rc5fix.4` 是社区 `dsh-live-browser` 的**非官方派生版**，使用 DSH 现有的 Electron 侧栏。操作只绑定发起会话、本插件实例创建的标签；不启动其他浏览器，也不修改 DSH 主程序。
 
@@ -26,12 +28,18 @@
 - 截图仅对现有、归属核验通过的自有标签提供，经用户单独确认后才抓取。只保存原生 PNG，随机文件名不含页面标题；工具结果不含图像、页面地址或绝对路径。默认目录和手工留存边界见[数据说明](PRIVACY.md)。
 - 任意网页脚本、本机文件上传、下载列表不可用。为兼容已有调用保留拒绝接口，旧配置不能开启。生产包不携带自动验收入口。
 
-## 兼容性与使用
+## 兼容性与安装
 
-目标宿主为 DSH `>=0.2.1-rc.3 <0.3.0`；Node.js `>=22.19`。标签工具仍使用 `browser_*`，**不要和原版同时启用**，也不要用候选版接管原版的标签或补造原版未知结果的证据。先读 [PRIVACY.md](PRIVACY.md)，并仅在你有权操作的页面使用。
+已验证的宿主为 **Windows DSH Desktop `0.2.2-rc.5`**。需要 Electron 原生侧栏，不支持 DSH Web 或无头环境。包声明 DSH `>=0.2.1-rc.3 <0.3.0`、Node.js `>=22.19`，不表示整个范围都已实测。标签工具仍使用 `browser_*`，**不要和原版同时启用**，也不要用候选版接管原版的标签或补造原版未知结果的证据。先读 [PRIVACY.md](PRIVACY.md)，并仅在你有权操作的页面使用。
 
-本候选保留 `private: true`，不准备直接执行 `npm publish`。实际发布前，发布方须核实本地修改的再分发授权，填入自己的维护者和仓库资料，核对目标市场规则，并在独立测试环境验证原生侧栏及截图。完整 MIT 声明随包分发。
+**从 Git 安装：** 当本仓库公开且版本标签发布后，完全退出已初始化的 Desktop，再用桌面版自带的 `dsh` 执行：
+
+```sh
+dsh plugin --profile desktop add "git+https://github.com/chuheaiaiai/dsh-live-browser-privacy.git#v0.3.0-privacy.3.rc5fix.4"
+```
+
+本派生版由 `chuheaiaiai` 维护。本次发布的本地修改已获权利人授权按 MIT 分发；[两份上游 MIT 声明](THIRD_PARTY_NOTICES.md)及其署名随包保留。`private: true` 用于防止误发 npm；本项目不发布 npm 包。
 
 ## 验证范围
 
-审阅源码的 1001 项回归通过，并在 Windows DSH Desktop `0.2.2-rc.5` 验证同一标签慢导航超时后的续接。`main` 只包含发包文件，不含开发用测试夹具或锁文件；请用上方 SHA-256 核对下载的正式安装包。
+基础版通过 1001 项回归，并在 Windows DSH Desktop `0.2.2-rc.5` 验证了同一标签慢导航超时后的续接。这些结果不等于从公开标签全新安装的验收。此版未验证原生 PNG 实拍，也未验证上述匿名公网 Git 安装。`main` 只包含发包文件，不含开发用测试夹具或锁文件。
